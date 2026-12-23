@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import re
 import time
 from datetime import datetime
 from typing import Dict
@@ -33,6 +32,12 @@ LANG_NAMES = {
     "en-IN": "English (Indian accent)",
     "ta-IN": "Tamil",
 }
+
+MODELS_TO_TRY = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+]
 
 
 class TranslateRequest(BaseModel):
@@ -71,10 +76,33 @@ async def speak_text(
 
 @app.post("/api/translate-question")
 async def translate_question(req: TranslateRequest):
-    """Translates an English Google Form question into Tamil."""
+    """Translates an English Google Form question/heading into natural Tamil using Gemini."""
     target = LANG_CODE_MAP.get(req.target_lang, "en")
     if target == "en":
         return {"translated_text": req.text}
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if api_key:
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            "Translate the following Google Form text from English into natural, polite Tamil script (தமிழ்). "
+            "Keep any leading question numbers like '1.' or '2.'. "
+            "Return ONLY the Tamil translation, with no extra explanation or quotes.\n\n"
+            f"Text: {req.text}"
+        )
+        for model_name in MODELS_TO_TRY:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                translated = (response.text or "").strip().strip('"').strip("'")
+                if translated:
+                    return {"translated_text": translated}
+            except Exception:
+                continue
+
+    # Fallback to GoogleTranslator if Gemini is temporarily unavailable
     try:
         translated = GoogleTranslator(source="en", target=target).translate(req.text)
         return {"translated_text": translated}
@@ -88,7 +116,7 @@ async def audio_to_english(
     question: str = Form(...),
     source_lang: str = Form("ta-IN"),
 ):
-    """Sends real recorded audio directly to Gemini with auto-retry and fallback for 503 spikes."""
+    """Sends real recorded audio to Gemini. Outputs Tamil script in Tamil mode, or English in English mode."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -101,37 +129,50 @@ async def audio_to_english(
         return {"transcript": "", "english_value": ""}
 
     mime_type = (audio.content_type or "audio/webm").split(";")[0].strip()
-    lang_name = LANG_NAMES.get(source_lang, "Tamil")
 
-    prompt = f"""
-You are a voice form-filling assistant for Indian users.
-The user is answering an English Google Form question by speaking in {lang_name} (they may also mix English words).
+    if source_lang == "ta-IN":
+        prompt = f"""
+You are a voice form-filling assistant for Tamil users.
+The user is answering a Google Form question (in Tamil mode). They may speak in Tamil, English, or a mix of both (Thanglish).
 
 Google Form Question: "{question}"
 
 Listen carefully to the audio and do the following:
 1. Transcribe accurately what the user said.
-2. Convert/translate their answer into the exact clean English value to type into the Google Form input box.
+2. Convert/translate/transliterate their answer into clean, natural TAMIL SCRIPT (தமிழ்) to type into the form input box.
+   - Even if the user speaks in English, write names, cities, occupations, and colleges in Tamil script (e.g., "Darshan Senthilkumar" -> "தர்ஷன் செந்தில்குமார்", "Mithra" -> "மித்ரா", "Chennai" -> "சென்னை", "Panimalar Engineering College" -> "பனிமலர் பொறியியல் கல்லூரி").
+3. Remove conversational filler (e.g., "My name is Mithra" or "Ennoda peyar Mithra" -> "மித்ரா").
+4. Exception for numbers: If the question asks for a phone number, pincode, age, or ID number, output DIGITS ONLY (e.g., "9842130524").
+5. Exception for email: If the question asks for an email address, output a clean lowercase English email with "@" and "." and NO spaces (e.g., "darshanofficial@gmail.com").
+6. If the audio is silent or unintelligible, return empty strings.
+
+Return ONLY valid JSON:
+{{"transcript": "what the user said", "english_value": "clean Tamil answer for the form"}}
+"""
+    else:
+        prompt = f"""
+You are a voice form-filling assistant for Indian users.
+The user is answering an English Google Form question by speaking in English (Indian accent).
+
+Google Form Question: "{question}"
+
+Listen carefully to the audio and do the following:
+1. Transcribe accurately what the user said.
+2. Convert their answer into the exact clean English value to type into the Google Form input box.
 3. Pay special attention to Indian personal names (e.g., Mithra, Dharshan, Senthilkumar), Indian college/institution names (e.g., Panimalar, Vaishnav, SRM, VIT), and Indian cities.
-4. Remove conversational filler (e.g., "My name is Mithra" or "Ennoda peyar Mithra" -> "Mithra").
-5. If the question asks for a phone number, Aadhaar, pincode, age, or ID number: output DIGITS ONLY (e.g., "nine eight four..." -> "984...").
-6. If the question asks for an email address: output a clean lowercase email with "@" and "." and NO spaces (e.g., "dharshan official at gmail dot com" -> "dharshanofficial@gmail.com").
+4. Remove conversational filler (e.g., "My name is Mithra" -> "Mithra").
+5. If the question asks for a phone number, pincode, age, or ID number: output DIGITS ONLY (e.g., "9842130524").
+6. If the question asks for an email address: output a clean lowercase email with "@" and "." and NO spaces (e.g., "darshanofficial@gmail.com").
 7. If the audio is silent or unintelligible, return empty strings.
 
 Return ONLY valid JSON:
 {{"transcript": "what the user said", "english_value": "clean English answer for the form"}}
 """
 
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.5-flash",
-        "gemini-3.8-flash",
-    ]
     client = genai.Client(api_key=api_key)
     last_error = None
 
-    for model_name in models_to_try:
+    for model_name in MODELS_TO_TRY:
         try:
             response = client.models.generate_content(
                 model=model_name,
