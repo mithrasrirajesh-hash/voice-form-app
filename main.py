@@ -2,8 +2,9 @@ import io
 import json
 import os
 import re
+import time
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Dict
 
 from deep_translator import GoogleTranslator
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -26,17 +27,11 @@ app.add_middleware(
 LANG_CODE_MAP = {
     "en-IN": "en",
     "ta-IN": "ta",
-    "hi-IN": "hi",
-    "te-IN": "te",
-    "ml-IN": "ml",
 }
 
 LANG_NAMES = {
     "en-IN": "English (Indian accent)",
     "ta-IN": "Tamil",
-    "hi-IN": "Hindi",
-    "te-IN": "Telugu",
-    "ml-IN": "Malayalam",
 }
 
 
@@ -65,7 +60,7 @@ async def speak_text(
     text: str = Query(...),
     lang: str = Query("ta-IN"),
 ):
-    """Generates a clear MP3 voice note in English, Tamil, Hindi, Telugu, or Malayalam."""
+    """Generates a clear MP3 voice note in English or Tamil."""
     gtts_lang = LANG_CODE_MAP.get(lang, "en")
     mp3_fp = io.BytesIO()
     tts = gTTS(text=text, lang=gtts_lang, slow=False)
@@ -76,7 +71,7 @@ async def speak_text(
 
 @app.post("/api/translate-question")
 async def translate_question(req: TranslateRequest):
-    """Translates an English Google Form question into the user's native language."""
+    """Translates an English Google Form question into Tamil."""
     target = LANG_CODE_MAP.get(req.target_lang, "en")
     if target == "en":
         return {"translated_text": req.text}
@@ -93,12 +88,12 @@ async def audio_to_english(
     question: str = Form(...),
     source_lang: str = Form("ta-IN"),
 ):
-    """Sends real recorded audio directly to Gemini for accurate Indian names, emails, numbers, and native languages."""
+    """Sends real recorded audio directly to Gemini with auto-retry and fallback for 503 spikes."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(
             status_code=500,
-            detail="GEMINI_API_KEY is not set in the terminal.",
+            detail="GEMINI_API_KEY is not set in the environment.",
         )
 
     audio_bytes = await audio.read()
@@ -127,23 +122,39 @@ Return ONLY valid JSON:
 {{"transcript": "what the user said", "english_value": "clean English answer for the form"}}
 """
 
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        data = json.loads(response.text)
-        return {
-            "transcript": str(data.get("transcript", "")).strip(),
-            "english_value": str(data.get("english_value", "")).strip(),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini audio error: {str(e)}")
+    models_to_try = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
+    ]
+    client = genai.Client(api_key=api_key)
+    last_error = None
+
+    for model_name in models_to_try:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            data = json.loads(response.text)
+            return {
+                "transcript": str(data.get("transcript", "")).strip(),
+                "english_value": str(data.get("english_value", "")).strip(),
+            }
+        except Exception as e:
+            last_error = e
+            err_str = str(e)
+            if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                time.sleep(1.5)
+                continue
+            break
+
+    raise HTTPException(status_code=500, detail=f"Gemini audio error: {str(last_error)}")
 
 
 @app.post("/api/submit")
